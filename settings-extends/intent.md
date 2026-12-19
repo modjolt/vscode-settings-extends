@@ -1,0 +1,1 @@
+Settings that extend other settings files in VS Code: "extends" in settings.json (user or folder) names one or more other settings files, which apply first; your own settings override them, live (microsoft/vscode#15909)

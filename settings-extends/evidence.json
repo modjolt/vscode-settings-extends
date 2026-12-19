@@ -1,0 +1,16 @@
+{
+  "note": "Selected by the author for this page. A selection is not an approval: publishing needs the person's own approval of the exact plan, in their own terminal.",
+  "approved": [
+    {
+      "file": "evidence/settings-extends.png",
+      "alt": "VS Code with the settings-extends mod: a project's .vscode/settings.json extends ../../company-settings/settings.json, and the editor shows that file's settings: a ruler at column 80, whitespace drawn",
+      "approved": true,
+      "size": 72267,
+      "sha256": "3a40b626261fb9df3cd28ec4ddb56195092c98ab8554650d4cfead9e38d92195",
+      "record": {
+        "content": "774adbed68281cd369f79cebb68e1097c2df3021200b48379ff51574ac7c17bf",
+        "date": "2026-12-19"
+      }
+    }
+  ]
+}

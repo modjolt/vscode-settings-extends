@@ -1,0 +1,297 @@
+diff --git a/src/vs/platform/configuration/common/configurationModels.ts b/src/vs/platform/configuration/common/configurationModels.ts
+index b037dc198394f66fdbb4ececa6a2f0b6a503418a..8d4128929b50cb2c2fa94f4872c98a459fc63067 100644
+--- a/src/vs/platform/configuration/common/configurationModels.ts
++++ b/src/vs/platform/configuration/common/configurationModels.ts
+@@ -7,7 +7,7 @@ import * as arrays from '../../../base/common/arrays.js';
+ import { IStringDictionary } from '../../../base/common/collections.js';
+ import { Emitter, Event } from '../../../base/common/event.js';
+ import * as json from '../../../base/common/json.js';
+-import { Disposable } from '../../../base/common/lifecycle.js';
++import { Disposable, DisposableStore } from '../../../base/common/lifecycle.js';
+ import { getOrSet, ResourceMap } from '../../../base/common/map.js';
+ import * as objects from '../../../base/common/objects.js';
+ import { IExtUri } from '../../../base/common/resources.js';
+@@ -19,6 +19,7 @@ import { FileOperation, IFileService } from '../../files/common/files.js';
+ import { ILogService } from '../../log/common/log.js';
+ import { Registry } from '../../registry/common/platform.js';
+ import { Workspace } from '../../workspace/common/workspace.js';
++import { resolveSettingsExtends } from './settingsExtends.js';
+ 
+ function freeze<T>(data: T): T {
+ 	return Object.isFrozen(data) ? data : objects.deepFreeze(data);
+@@ -572,11 +573,14 @@ export class UserSettings extends Disposable {
+ 	private readonly parser: ConfigurationModelParser;
+ 	protected readonly _onDidChange: Emitter<void> = this._register(new Emitter<void>());
+ 	readonly onDidChange: Event<void> = this._onDidChange.event;
++	// the settings files this one extends, watched like it
++	private extended: URI[] = [];
++	private readonly extendedWatchers = this._register(new DisposableStore());
+ 
+ 	constructor(
+ 		private readonly userSettingsResource: URI,
+ 		protected parseOptions: ConfigurationParseOptions,
+-		extUri: IExtUri,
++		private readonly extUri: IExtUri,
+ 		private readonly fileService: IFileService,
+ 		private readonly logService: ILogService,
+ 	) {
+@@ -586,15 +590,17 @@ export class UserSettings extends Disposable {
+ 		// Also listen to the resource incase the resource is a symlink - https://github.com/microsoft/vscode/issues/118134
+ 		this._register(this.fileService.watch(this.userSettingsResource));
+ 		this._register(Event.any(
+-			Event.filter(this.fileService.onDidFilesChange, e => e.contains(this.userSettingsResource)),
+-			Event.filter(this.fileService.onDidRunOperation, e => (e.isOperation(FileOperation.CREATE) || e.isOperation(FileOperation.COPY) || e.isOperation(FileOperation.DELETE) || e.isOperation(FileOperation.WRITE)) && extUri.isEqual(e.resource, userSettingsResource))
++			Event.filter(this.fileService.onDidFilesChange, e => e.contains(this.userSettingsResource) || this.extended.some(r => e.contains(r))),
++			Event.filter(this.fileService.onDidRunOperation, e => (e.isOperation(FileOperation.CREATE) || e.isOperation(FileOperation.COPY) || e.isOperation(FileOperation.DELETE) || e.isOperation(FileOperation.WRITE)) && (extUri.isEqual(e.resource, userSettingsResource) || this.extended.some(r => extUri.isEqual(e.resource, r))))
+ 		)(() => this._onDidChange.fire()));
+ 	}
+ 
+ 	async loadConfiguration(): Promise<ConfigurationModel> {
+ 		try {
+ 			const content = await this.fileService.readFile(this.userSettingsResource);
+-			this.parser.parse(content.value.toString() || '{}', this.parseOptions);
++			const resolved = await resolveSettingsExtends(content.value.toString() || '{}', this.userSettingsResource, this.fileService, this.extUri, this.logService);
++			this.watchExtended(resolved.extended);
++			this.parser.parse(resolved.content, this.parseOptions);
+ 			return this.parser.configurationModel;
+ 		} catch (e) {
+ 			return ConfigurationModel.createEmptyModel(this.logService);
+@@ -609,6 +615,14 @@ export class UserSettings extends Disposable {
+ 		return this.parser.configurationModel;
+ 	}
+ 
++	private watchExtended(extended: URI[]): void {
++		this.extended = extended;
++		this.extendedWatchers.clear();
++		for (const resource of extended) {
++			this.extendedWatchers.add(this.fileService.watch(resource));
++		}
++	}
++
+ 	getRestrictedSettings(): string[] {
+ 		return this.parser.restrictedConfigurations;
+ 	}
+diff --git a/src/vs/platform/configuration/common/settingsExtends.ts b/src/vs/platform/configuration/common/settingsExtends.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3245cd9c1e582a7d7b016ecb40f6c8f9f06a1d74
+--- /dev/null
++++ b/src/vs/platform/configuration/common/settingsExtends.ts
+@@ -0,0 +1,118 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { getErrorMessage } from '../../../base/common/errors.js';
++import { parse, ParseError } from '../../../base/common/json.js';
++import { IExtUri } from '../../../base/common/resources.js';
++import { URI } from '../../../base/common/uri.js';
++import { localize } from '../../../nls.js';
++import { IFileService } from '../../files/common/files.js';
++import { ILogService } from '../../log/common/log.js';
++import { Registry } from '../../registry/common/platform.js';
++import { ConfigurationScope, Extensions, IConfigurationRegistry } from './configurationRegistry.js';
++
++/**
++ * `"extends"` in a settings file names one or more other settings files, relative to it or absolute.
++ * They apply first, in order, and the file's own settings override them. A `[language]` block is
++ * merged key by key. A file may extend files that extend others; a loop is cut where it closes.
++ */
++export const SETTINGS_EXTENDS_KEY = 'extends';
++const MAX_DEPTH = 16;
++
++type Settings = Record<string, unknown>;
++
++export interface IResolvedSettingsContent {
++	/** The settings to parse: the content as it was when it has no `"extends"`, else the merged settings */
++	readonly content: string;
++	/** The files that were extended, directly or not, to watch for changes */
++	readonly extended: URI[];
++}
++
++export async function resolveSettingsExtends(content: string, resource: URI, fileService: IFileService, extUri: IExtUri, logService: ILogService): Promise<IResolvedSettingsContent> {
++	const own = parseSettings(content);
++	if (!own || own[SETTINGS_EXTENDS_KEY] === undefined) {
++		return { content, extended: [] };
++	}
++	const extended: URI[] = [];
++	const merged = await resolve(own, resource, [resource], 0, fileService, extUri, logService, extended);
++	return { content: JSON.stringify(merged), extended };
++}
++
++async function resolve(settings: Settings, resource: URI, chain: URI[], depth: number, fileService: IFileService, extUri: IExtUri, logService: ILogService, extended: URI[]): Promise<Settings> {
++	const { [SETTINGS_EXTENDS_KEY]: names, ...own } = settings;
++	const list = typeof names === 'string' ? [names] : Array.isArray(names) ? names.filter((n): n is string => typeof n === 'string') : [];
++	let result: Settings = {};
++	for (const name of list) {
++		const target = toResource(name.trim(), resource, extUri);
++		if (!target) {
++			continue;
++		}
++		if (!extended.some(r => extUri.isEqual(r, target))) {
++			extended.push(target);
++		}
++		if (chain.some(r => extUri.isEqual(r, target)) || depth >= MAX_DEPTH) {
++			continue; // a loop, or too deep: what is already there stays
++		}
++		let other: Settings | undefined;
++		try {
++			other = parseSettings((await fileService.readFile(target, { atomic: true })).value.toString());
++		} catch (error) {
++			logService.warn(`Settings in ${resource.toString()} extend ${target.toString()}, which could not be read: ${getErrorMessage(error)}`);
++		}
++		if (other) {
++			result = mergeSettings(result, await resolve(other, target, [...chain, target], depth + 1, fileService, extUri, logService, extended));
++		}
++	}
++	return mergeSettings(result, own);
++}
++
++function toResource(name: string, resource: URI, extUri: IExtUri): URI | undefined {
++	if (!name) {
++		return undefined;
++	}
++	if (/^[a-zA-Z]:[\\/]/.test(name) || name.startsWith('\\\\')) {
++		return resource.scheme === 'file' ? URI.file(name) : resource.with({ path: '/' + name.replace(/\\/g, '/') });
++	}
++	const path = name.replace(/\\/g, '/');
++	if (path.startsWith('/')) {
++		return resource.with({ path });
++	}
++	return extUri.joinPath(extUri.dirname(resource), path);
++}
++
++function parseSettings(content: string): Settings | undefined {
++	const errors: ParseError[] = [];
++	const value = parse(content, errors, { allowTrailingComma: true, allowEmptyContent: true });
++	return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
++}
++
++function isObject(value: unknown): value is Settings {
++	return !!value && typeof value === 'object' && !Array.isArray(value);
++}
++
++function mergeSettings(base: Settings, own: Settings): Settings {
++	const result: Settings = { ...base };
++	for (const [key, value] of Object.entries(own)) {
++		const before = result[key];
++		// a [language] block: its settings merge, the rest of a setting's value is replaced
++		result[key] = key.startsWith('[') && isObject(before) && isObject(value) ? { ...before, ...value } : value;
++	}
++	return result;
++}
++
++Registry.as<IConfigurationRegistry>(Extensions.Configuration).registerConfiguration({
++	id: 'settingsExtends',
++	order: 9999,
++	type: 'object',
++	title: localize('settingsExtends', "Settings files"),
++	properties: {
++		[SETTINGS_EXTENDS_KEY]: {
++			type: ['string', 'array'],
++			items: { type: 'string' },
++			scope: ConfigurationScope.RESOURCE,
++			markdownDescription: localize('settingsExtends.description', "Other settings files that this settings file extends, relative to it or absolute: `\"extends\": \"../shared/settings.json\"` or a list. They apply first, in order, and the settings in this file override them. A `[language]` block is merged setting by setting. A change to an extended file applies at once."),
++		}
++	}
++});
+diff --git a/src/vs/workbench/services/configuration/browser/configuration.ts b/src/vs/workbench/services/configuration/browser/configuration.ts
+index a3ba725c87045ed712b6a36806b251b58bf2c98c..290de4a63c56a429a356ddd0f2177ac254f29ec6 100644
+--- a/src/vs/workbench/services/configuration/browser/configuration.ts
++++ b/src/vs/workbench/services/configuration/browser/configuration.ts
+@@ -22,6 +22,7 @@ import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uri
+ import { ILogService } from '../../../../platform/log/common/log.js';
+ import { IStringDictionary } from '../../../../base/common/collections.js';
+ import { joinPath } from '../../../../base/common/resources.js';
++import { resolveSettingsExtends } from '../../../../platform/configuration/common/settingsExtends.js';
+ import { Registry } from '../../../../platform/registry/common/platform.js';
+ import { isEmptyObject, isObject } from '../../../../base/common/types.js';
+ import { DefaultConfiguration as BaseDefaultConfiguration } from '../../../../platform/configuration/common/configurations.js';
+@@ -294,6 +295,9 @@ class FileServiceBasedConfiguration extends Disposable {
+ 
+ 	private readonly _onDidChange: Emitter<void> = this._register(new Emitter<void>());
+ 	readonly onDidChange: Event<void> = this._onDidChange.event;
++	// the settings files the settings file extends, watched like it
++	private extended: URI[] = [];
++	private readonly extendedWatchers = this._register(new DisposableStore());
+ 
+ 	constructor(
+ 		name: string,
+@@ -360,7 +364,13 @@ class FileServiceBasedConfiguration extends Disposable {
+ 
+ 		// parse
+ 		if (settingsContent !== undefined) {
+-			this._folderSettingsModelParser.parse(settingsContent, this._folderSettingsParseOptions);
++			const resolved = await resolveSettingsExtends(settingsContent, this.settingsResource, this.fileService, this.uriIdentityService.extUri, this.logService);
++			this.extended = resolved.extended;
++			this.extendedWatchers.clear();
++			for (const resource of resolved.extended) {
++				this.extendedWatchers.add(this.fileService.watch(resource));
++			}
++			this._folderSettingsModelParser.parse(resolved.content, this._folderSettingsParseOptions);
+ 		}
+ 		for (let index = 0; index < standAloneConfigurationContents.length; index++) {
+ 			const contents = standAloneConfigurationContents[index][1];
+@@ -396,8 +406,8 @@ class FileServiceBasedConfiguration extends Disposable {
+ 	}
+ 
+ 	private handleFileChangesEvent(event: FileChangesEvent): boolean {
+-		// One of the resources has changed
+-		if (this.allResources.some(resource => event.contains(resource))) {
++		// One of the resources, or a settings file they extend, has changed
++		if (this.allResources.some(resource => event.contains(resource)) || this.extended.some(resource => event.contains(resource))) {
+ 			return true;
+ 		}
+ 		// One of the resource's parent got deleted
+@@ -410,7 +420,7 @@ class FileServiceBasedConfiguration extends Disposable {
+ 	private handleFileOperationEvent(event: FileOperationEvent): boolean {
+ 		// One of the resources has changed
+ 		if ((event.isOperation(FileOperation.CREATE) || event.isOperation(FileOperation.COPY) || event.isOperation(FileOperation.DELETE) || event.isOperation(FileOperation.WRITE))
+-			&& this.allResources.some(resource => this.uriIdentityService.extUri.isEqual(event.resource, resource))) {
++			&& [...this.allResources, ...this.extended].some(resource => this.uriIdentityService.extUri.isEqual(event.resource, resource))) {
+ 			return true;
+ 		}
+ 		// One of the resource's parent got deleted
+@@ -519,6 +529,9 @@ class FileServiceBasedRemoteUserConfiguration extends Disposable {
+ 
+ 	private readonly fileWatcherDisposable = this._register(new MutableDisposable());
+ 	private readonly directoryWatcherDisposable = this._register(new MutableDisposable());
++	// the settings files the settings file extends, watched like it
++	private extended: URI[] = [];
++	private readonly extendedWatchers = this._register(new DisposableStore());
+ 
+ 	constructor(
+ 		private readonly configurationResource: URI,
+@@ -571,7 +584,13 @@ class FileServiceBasedRemoteUserConfiguration extends Disposable {
+ 	async reload(): Promise<ConfigurationModel> {
+ 		try {
+ 			const content = await this.resolveContent();
+-			this.parser.parse(content, this.parseOptions);
++			const resolved = await resolveSettingsExtends(content, this.configurationResource, this.fileService, this.uriIdentityService.extUri, this.logService);
++			this.extended = resolved.extended;
++			this.extendedWatchers.clear();
++			for (const resource of resolved.extended) {
++				this.extendedWatchers.add(this.fileService.watch(resource));
++			}
++			this.parser.parse(resolved.content, this.parseOptions);
+ 			return this.parser.configurationModel;
+ 		} catch (e) {
+ 			return ConfigurationModel.createEmptyModel(this.logService);
+@@ -600,6 +619,8 @@ class FileServiceBasedRemoteUserConfiguration extends Disposable {
+ 			this.onResourceExists(false);
+ 		} else if (event.contains(this.configurationResource, FileChangeType.UPDATED)) {
+ 			affectedByChanges = true;
++		} else if (this.extended.some(resource => event.contains(resource))) {
++			affectedByChanges = true;
+ 		}
+ 
+ 		if (affectedByChanges) {
+@@ -609,7 +630,7 @@ class FileServiceBasedRemoteUserConfiguration extends Disposable {
+ 
+ 	private handleFileOperationEvent(event: FileOperationEvent): void {
+ 		if ((event.isOperation(FileOperation.CREATE) || event.isOperation(FileOperation.COPY) || event.isOperation(FileOperation.DELETE) || event.isOperation(FileOperation.WRITE))
+-			&& this.uriIdentityService.extUri.isEqual(event.resource, this.configurationResource)) {
++			&& [this.configurationResource, ...this.extended].some(resource => this.uriIdentityService.extUri.isEqual(event.resource, resource))) {
+ 			this.reloadConfigurationScheduler.schedule();
+ 		}
+ 	}
